@@ -145,6 +145,7 @@ impl App {
             (A_FIND, self.find.is_some()),
             (A_FONTS, self.font_menu.is_some()),
             (A_CONFIRM, self.confirm.is_some()),
+            (A_LINK_MENU, self.link_menu.is_some()),
         ];
         for (key, open) in popups {
             if !open {
@@ -223,6 +224,11 @@ impl App {
         if self.palette.is_some() {
             ui.pop(A_PALETTE);
             self.draw_palette(&mut ui, &m);
+            ui.unpop();
+        }
+        if let Some(menu) = &self.link_menu {
+            ui.pop(A_LINK_MENU);
+            draw_link_menu(&mut ui, &m, menu);
             ui.unpop();
         }
 
@@ -868,6 +874,47 @@ fn draw_colon(ui: &mut Ui, m: &Metrics, rect: Rect, cursor: (f32, f32), colon: &
 }
 
 /// The question before a restart that stops a command.
+/// The menu of a link or a path: the target at the top, then one row for each action. It opens at the mouse
+/// and stays in the window.
+fn draw_link_menu(ui: &mut Ui, m: &Metrics, menu: &LinkMenu) {
+    let (t, s) = (ui.t, m.s);
+    let (row_h, head_h) = (28.0 * s, 26.0 * s);
+    let width = 250.0 * s;
+    let height = head_h + menu.items.len() as f32 * row_h + 10.0 * s;
+    let x = menu.x.min(ui.w - width - 4.0 * s).max(4.0 * s);
+    let y = if menu.y + height > ui.h - 4.0 * s { (menu.y - height).max(m.bar) } else { menu.y };
+    let r = Rect { x, y, w: width, h: height };
+    ui.panel(r, t.panel, 6.0 * s);
+    ui.hit(r, Hit::Block);
+    // The target. A long path shows its end: the name of the file is the important part.
+    let room = r.w - 24.0 * s;
+    let mut head: String = menu.target.clone();
+    while head.chars().count() > 3 && ui.width(&head, Font::Ui, 10.5) > room {
+        head = format!("\u{2026}{}", head.chars().skip(4).collect::<String>());
+    }
+    ui.text(r.x + 12.0 * s, r.y + 4.0 * s + head_h / 2.0, &head, t.dim, Font::Ui, 10.5, Align::Left);
+    ui.rect(Rect { x: r.x + 1.0, y: r.y + head_h + 2.0 * s, w: r.w - 2.0, h: 1.0 }, mix(t.border, t.panel, 0.3), 255, 0.0);
+    for (i, (action, label)) in menu.items.iter().enumerate() {
+        let row = Rect { x: r.x + 4.0 * s, y: r.y + head_h + 6.0 * s + i as f32 * row_h, w: r.w - 8.0 * s, h: row_h };
+        let mid = row.y + row_h / 2.0;
+        let hot = ui.hot(row);
+        if hot || i == menu.selected {
+            ui.rect(row, t.panel_hi, 255, 4.0 * s);
+        }
+        let icon = match action {
+            LinkAction::Open => Icon::ExternalLink,
+            LinkAction::Copy => Icon::Copy,
+            LinkAction::GoTo => Icon::FolderInput,
+            LinkAction::Zed(_) => Icon::CodeXml,
+            LinkAction::Vim(_) => Icon::SquareTerminal,
+            LinkAction::Reveal => Icon::FolderSearch,
+        };
+        ui.icon(row.x + 14.0 * s, mid, icon, if hot || i == menu.selected { t.fg } else { t.dim }, 13.0);
+        ui.text(row.x + 30.0 * s, mid, label, t.fg, Font::Ui, 12.0, Align::Left);
+        ui.hit(row, Hit::LinkItem(i));
+    }
+}
+
 fn draw_confirm(ui: &mut Ui, m: &Metrics, rect: Rect, pane: &Pane, clean: bool) {
     let (t, s) = (ui.t, m.s);
     let width = (460.0 * s).min(rect.w - 2.0 * m.pad - m.lane);

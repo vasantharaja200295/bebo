@@ -748,3 +748,20 @@ Neovim (LazyVim) showed two faults that Windows Terminal does not have.
 - **Cell grid.** A character from a fallback font (an icon, a symbol, a letter with an accent) has another width, and the text after it in the same row moved off the grid. Each character that is not ASCII is now a separate text row at its cell, as wide characters were already. ASCII text keeps its runs, because ASCII has the width of the cell in the terminal font.
 - **Skipped frames.** A frame that the window did not show (`Occluded` or `Timeout`) is drawn again 100 ms later, until one shows.
 - Test note: with the display off (power plan: 3 minutes), Windows does not compose new GPU frames, and a capture shows an old image. Check that the display is on before a visual test.
+
+## 28. Link menu (2026-11-22)
+
+A right click on a URL or a path opens a menu at the mouse (`open_link_menu`, `draw_link_menu`). Arrow keys and Enter also work; Esc or a click outside closes it.
+
+| Target | Actions |
+|---|---|
+| URL | Open in browser, Copy link |
+| File | Open, Go to folder, Copy path, Open in Zed, Open in Neovim (or Vim), Show in Explorer |
+| Folder | Go to folder, Copy path, Open in Zed, Open in Neovim, Show in Explorer |
+
+- The editors show only if they are in the PATH of a new shell (`pty::which`).
+- "Go to folder" shows only at an empty prompt, not in WSL. It types `Set-Location -LiteralPath '...'`, `cd /d "..."`, or `cd '...'` for the shell.
+- "Open in Zed" runs `zed file:line:col` with no console window. "Open in Neovim" opens a new tab in the folder of the file; the shell runs the editor (`BEBO_RUN`, now a parameter of `spawn_shell`) and stays after it.
+- `file.rs:12:5` gives line 12, column 5 (`line_col`, with a unit test).
+- A relative path is the current folder of the shell joined with the text. For the menu, the path does not have to exist: a text with a `\` or `/`, or a file extension (`main.rs`), is a path (`resolve_link` with `any_path`). The hover underline and the left click still need a path that exists, so that not every word with a dot is a link.
+- Tested in a test window: the three menus, Go to folder, and Open in Neovim (Neovim opened at 12:5). Not tested, because they open other windows: Open, Copy, Open in Zed, Show in Explorer.

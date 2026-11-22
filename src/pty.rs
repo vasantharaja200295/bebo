@@ -257,6 +257,7 @@ impl Profile {
 
 /// Starts a shell on a new PTY. The shell writes into `term`.
 /// `banner` is "SGR code|text". The PowerShell script prints it above the first prompt.
+/// `run` is a command that the PowerShell script runs before the first prompt (for example an editor).
 pub fn spawn_shell(
     term: SharedTerm,
     proxy: Proxy,
@@ -264,6 +265,7 @@ pub fn spawn_shell(
     cwd: Option<PathBuf>,
     profile: Profile,
     banner: Option<String>,
+    run: Option<String>,
 ) -> io::Result<EventLoopSender> {
     let mut env = fresh_env();
     env.insert("TERM_PROGRAM".into(), "bebo".into());
@@ -271,8 +273,9 @@ pub fn spawn_shell(
     if let Some(banner) = banner {
         env.insert("BEBO_BANNER".into(), banner);
     }
-    // Test aid: the PowerShell script runs the command in BEBO_RUN before the first prompt.
-    if let Ok(run) = std::env::var("BEBO_RUN") {
+    // The PowerShell script runs the command in BEBO_RUN before the first prompt.
+    // The variable of the bebo process is a test aid.
+    if let Some(run) = run.or_else(|| std::env::var("BEBO_RUN").ok()) {
         env.insert("BEBO_RUN".into(), run);
     }
 
@@ -327,6 +330,13 @@ pub fn spawn_shell(
 /// The folder of the zsh and bash integration files. bebo writes them at each shell start.
 fn integration_dir() -> PathBuf {
     std::env::temp_dir().join("bebo-shell")
+}
+
+/// The full path of `program` in the PATH that a new shell gets, if it is installed.
+pub fn which(program: &str) -> Option<String> {
+    let env = fresh_env();
+    let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("path")).map(|(_, v)| v.as_str()).unwrap_or_default();
+    find_program(path, program)
 }
 
 fn find_program(path: &str, program: &str) -> Option<String> {

@@ -456,8 +456,39 @@ enum Hit {
     /// A control of the settings page: (row, choice).
     Setting(u8, u8),
     SettingsPage(usize),
+    /// A row of the link menu.
+    LinkItem(usize),
     /// A popup. A click here does nothing and does not go to the terminal.
     Block,
+}
+
+/// What the menu of a link or a path can do (right click).
+#[derive(Clone, PartialEq, Debug)]
+enum LinkAction {
+    /// Opens the URL in the browser, or the file with its app.
+    Open,
+    Copy,
+    /// `cd` to the folder in the shell of the pane.
+    GoTo,
+    /// Opens the file or the folder in Zed: the path of the Zed command.
+    Zed(String),
+    /// Opens the file or the folder in Neovim or Vim, in a new tab: the path of the editor.
+    Vim(String),
+    /// Shows the file or the folder in Explorer.
+    Reveal,
+}
+
+/// The menu of a link or a path, open at the mouse.
+struct LinkMenu {
+    x: f32,
+    y: f32,
+    pane: usize,
+    /// The URL or the full path.
+    target: String,
+    /// Line and column from a link such as `main.rs:12:5`.
+    line: Option<(u32, u32)>,
+    items: Vec<(LinkAction, &'static str)>,
+    selected: usize,
 }
 
 /// Adds the four sizes of the dark and the light version of an icon. The light version has the id + 10.
@@ -486,6 +517,7 @@ const A_COLON: u32 = 3;
 const A_FIND: u32 = 4;
 const A_FONTS: u32 = 5;
 const A_CONFIRM: u32 = 6;
+const A_LINK_MENU: u32 = 7;
 /// Settings switch `n` uses `A_SWITCH + n`.
 const A_SWITCH: u32 = 50;
 /// Pane `n` uses `A_CARET + 2 * n` for the caret x position and the next key for the caret row.
@@ -671,6 +703,8 @@ struct App {
     press: Option<Press>,
     drag_divider: Option<usize>,
     drag_minimap: Option<usize>,
+    /// The menu of a link or a path (right click).
+    link_menu: Option<LinkMenu>,
     /// The tab that the mouse moves in the tab bar, and the distance from the left side of the tab to the mouse.
     drag_tab: Option<(usize, f32)>,
     last_click: (Instant, Point, u8),
@@ -762,14 +796,15 @@ impl App {
     }
 
     /// `size` is the expected size in cells. A correct first size prevents a redraw by the shell after the layout.
-    fn new_pane(&mut self, cwd: Option<PathBuf>, profile: Profile, size: (usize, usize)) -> usize {
+    /// `run` is a command that the shell runs before its first prompt (PowerShell only).
+    fn new_pane(&mut self, cwd: Option<PathBuf>, profile: Profile, size: (usize, usize), run: Option<String>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let (cols, rows) = (size.0.max(2), size.1.max(1));
         let proxy = Proxy { id, generation: 0, proxy: self.proxy.clone() };
         let term = pty::new_term(proxy.clone(), cols, rows);
         let size = Self::window_size(cols, rows, self.gpu.as_ref());
-        let tx = pty::spawn_shell(term.clone(), proxy, size, cwd.clone(), profile, None).expect("cannot start the shell");
+        let tx = pty::spawn_shell(term.clone(), proxy, size, cwd.clone(), profile, None, run).expect("cannot start the shell");
         self.add_pane(id, term, tx, cwd, profile, (cols, rows));
         id
     }
@@ -806,8 +841,13 @@ impl App {
         // A split keeps the folder of its pane: see `split`.
         let cwd = if self.tabs.is_empty() { None } else { platform::home() };
         let profile = profile.or(self.focus_pane().map(|p| p.profile)).unwrap_or_else(Profile::default_profile);
+        self.open_tab(cwd, profile, None);
+    }
+
+    /// A new tab with a shell in folder `cwd`. The shell runs `run` before its first prompt.
+    fn open_tab(&mut self, cwd: Option<PathBuf>, profile: Profile, run: Option<String>) {
         let size = self.focus_pane().map_or((100, 30), |p| (p.cols, p.rows));
-        let id = self.new_pane(cwd, profile, size);
+        let id = self.new_pane(cwd, profile, size, run);
         self.tabs.push(Tab { id, root: Node::Leaf(id), focus: id, name: None, settings: false });
         self.active = self.tabs.len() - 1;
         self.relayout();
@@ -822,7 +862,7 @@ impl App {
         }
         let (cwd, profile, cols, rows) = self.focus_pane().map(|p| (p.cwd.clone(), p.profile, p.cols, p.rows)).unwrap();
         let size = if side_by_side { (cols / 2, rows) } else { (cols, rows / 2) };
-        let id = self.new_pane(cwd, profile, size);
+        let id = self.new_pane(cwd, profile, size, None);
         let tab = &mut self.tabs[self.active];
         tab.root.split(focus, id, side_by_side);
         tab.focus = id;
@@ -938,7 +978,7 @@ impl App {
         let proxy = Proxy { id, generation: pane.generation, proxy: self.proxy.clone() };
         let size = Self::window_size(pane.cols, pane.rows, gpu);
         let banner = powershell.then(|| format!("{color}|{banner}"));
-        match pty::spawn_shell(pane.term.clone(), proxy, size, pane.cwd.clone(), pane.profile, banner) {
+        match pty::spawn_shell(pane.term.clone(), proxy, size, pane.cwd.clone(), pane.profile, banner, None) {
             Ok(tx) => pane.tx = tx,
             Err(err) => {
                 let mut term = pane.term.lock();
@@ -1140,6 +1180,11 @@ impl App {
             self.font_menu = None;
             self.redraw();
         }
+        if self.link_menu.is_some() && !matches!(hit, Some(Hit::LinkItem(_))) {
+            self.link_menu = None;
+            self.redraw();
+            return;
+        }
         if self.palette.is_some() && !matches!(hit, Some(Hit::PaletteItem(_) | Hit::Block)) {
             self.palette = None;
             self.redraw();
@@ -1239,6 +1284,7 @@ impl App {
                 self.redraw();
             },
             Hit::Font(i) => self.set_font_family(i),
+            Hit::LinkItem(i) => self.run_link_action(i),
             Hit::WinMin => {
                 if let Some(window) = window {
                     window.set_minimized(true);
@@ -1351,7 +1397,7 @@ impl App {
         if cell != self.hover_cell {
             self.hover_cell = cell;
             // ponytail: each new cell asks the disk if the path exists. Add a cache if a network folder makes this slow.
-            let link = cell.and_then(|(id, point)| self.link_at(id, point).map(|(_, first, last)| (id, first, last)));
+            let link = cell.and_then(|(id, point)| self.link_at(id, point, false).map(|(_, _, first, last)| (id, first, last)));
             if link != self.hover_link {
                 self.hover_link = link;
                 self.redraw();
@@ -1583,9 +1629,10 @@ impl App {
         self.redraw();
     }
 
-    /// The URL or the file path at `point`: the target to open, and the first and last cell of its text.
-    /// A link can continue on the next rows if the terminal wrapped the line.
-    fn link_at(&self, id: usize, point: Point) -> Option<(String, Point, Point)> {
+    /// The URL or the file path at `point`: the target to open, the line and column in the text (`main.rs:12:5`),
+    /// and the first and last cell of the text. A link can continue on the next rows if the terminal wrapped the line.
+    /// With `any_path`, a path that does not exist is also a target (see `resolve_link`).
+    fn link_at(&self, id: usize, point: Point, any_path: bool) -> Option<(String, Option<(u32, u32)>, Point, Point)> {
         let pane = self.panes.get(&id)?;
         let term = pane.term.lock();
         let grid = term.grid();
@@ -1601,17 +1648,114 @@ impl App {
             },
         };
         drop(term);
-        resolve_link(&text, pane.cwd.as_deref()).map(|target| (target, first, last))
+        resolve_link(&text, pane.cwd.as_deref(), any_path).map(|target| (target, line_col(&text), first, last))
     }
 
     /// Opens the URL or the file path at `point`. Returns `false` if there is no link.
     fn open_link(&self, id: usize, point: Point) -> bool {
-        let Some((target, ..)) = self.link_at(id, point) else { return false };
-        // A program or a script does not start from a click. The file manager shows the file.
-        let risky = ["exe", "bat", "cmd", "com", "ps1", "msi", "vbs", "js", "lnk", "scr", "app", "command", "sh", "pkg"];
-        let extension = std::path::Path::new(&target).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
-        let is_url = target.starts_with("http");
-        platform::open(&target, !is_url && extension.is_some_and(|e| risky.contains(&e.as_str())))
+        let Some((target, ..)) = self.link_at(id, point, false) else { return false };
+        open_target(&target)
+    }
+
+    /// Opens the menu of the link or the path below the mouse (right click). The menu has only the actions that
+    /// can work: the editors that are installed, and "Go to folder" only at an empty prompt.
+    fn open_link_menu(&mut self) {
+        let (x, y) = self.mouse;
+        let had_menu = self.link_menu.take().is_some();
+        let found = self.pane_at(x, y).filter(|(id, _)| !self.mouse_reported(*id)).and_then(|(id, rect)| {
+            let (point, _) = self.cell_at(id, rect, x, y)?;
+            self.link_at(id, point, true).map(|(target, line, ..)| (id, target, line))
+        });
+        let Some((pane, target, line)) = found else {
+            if had_menu {
+                self.redraw();
+            }
+            return;
+        };
+        let is_url = target.starts_with("http://") || target.starts_with("https://");
+        let mut items = Vec::new();
+        if is_url {
+            items.push((LinkAction::Open, "Open in browser"));
+            items.push((LinkAction::Copy, "Copy link"));
+        } else {
+            let is_dir = std::path::Path::new(&target).is_dir();
+            if !is_dir {
+                items.push((LinkAction::Open, "Open"));
+            }
+            if self.at_empty_prompt(pane) {
+                items.push((LinkAction::GoTo, "Go to folder"));
+            }
+            items.push((LinkAction::Copy, "Copy path"));
+            let exe = |name: &str| pty::which(&if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+            if let Some(zed) = exe("zed") {
+                items.push((LinkAction::Zed(zed), "Open in Zed"));
+            }
+            match (exe("nvim"), exe("vim")) {
+                (Some(nvim), _) => items.push((LinkAction::Vim(nvim), "Open in Neovim")),
+                (None, Some(vim)) => items.push((LinkAction::Vim(vim), "Open in Vim")),
+                _ => {},
+            }
+            items.push((LinkAction::Reveal, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }));
+        }
+        self.link_menu = Some(LinkMenu { x, y, pane, target, line, items, selected: 0 });
+        self.redraw();
+    }
+
+    /// The shell of pane `id` waits at its prompt with no command text, and it can run `cd`.
+    fn at_empty_prompt(&self, id: usize) -> bool {
+        let Some(pane) = self.panes.get(&id) else { return false };
+        if pane.input_start.is_none() || matches!(pane.profile, Profile::Wsl) {
+            return false;
+        }
+        let term = pane.term.lock();
+        !term.mode().contains(TermMode::ALT_SCREEN) && Region::new(pane, &term).is_some_and(|r| r.end == 0)
+    }
+
+    /// Runs row `index` of the link menu, and closes the menu.
+    fn run_link_action(&mut self, index: usize) {
+        let Some(menu) = self.link_menu.take() else { return };
+        self.redraw();
+        let Some((action, _)) = menu.items.get(index).cloned() else { return };
+        let path = PathBuf::from(&menu.target);
+        // A folder, or the folder of a file.
+        let folder = if path.is_dir() { path.clone() } else { path.parent().map_or(path.clone(), PathBuf::from) };
+        match action {
+            LinkAction::Open => {
+                open_target(&menu.target);
+            },
+            LinkAction::Copy => self.set_clipboard(menu.target.clone()),
+            LinkAction::GoTo => {
+                let Some(pane) = self.panes.get(&menu.pane) else { return };
+                let folder = folder.display().to_string();
+                let command = match pane.profile {
+                    Profile::Cmd => format!("cd /d \"{folder}\"\r"),
+                    Profile::Zsh | Profile::Bash => format!("cd '{}'\r", folder.replace('\'', "'\\''")),
+                    _ => format!("Set-Location -LiteralPath '{}'\r", folder.replace('\'', "''")),
+                };
+                self.send(menu.pane, command.into_bytes());
+            },
+            LinkAction::Zed(zed) => {
+                // Zed opens `file:line:column`.
+                let arg = match menu.line {
+                    Some((line, column)) if !path.is_dir() => format!("{}:{line}:{column}", menu.target),
+                    _ => menu.target.clone(),
+                };
+                spawn_quiet(&zed, &[arg]);
+            },
+            LinkAction::Vim(vim) => {
+                // A new tab in the folder of the file runs the editor, and the shell stays after the editor ends.
+                let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+                let mut command = format!("& {}", quote(&vim));
+                if let Some((line, column)) = menu.line.filter(|_| !path.is_dir()) {
+                    command += &format!(" {}", quote(&format!("+call cursor({line},{column})")));
+                }
+                command += &format!(" {}", quote(&menu.target));
+                self.open_tab(Some(folder), Profile::default_profile(), Some(command));
+            },
+            LinkAction::Reveal => {
+                platform::open(&menu.target, true);
+            },
+        }
     }
 
     /// `font_px` is in physical pixels.
@@ -1897,6 +2041,19 @@ impl App {
             pane.badge = None;
         }
 
+        if let Some(menu) = self.link_menu.as_mut() {
+            match &key {
+                Key::Named(NamedKey::ArrowDown) => menu.selected = (menu.selected + 1).min(menu.items.len().saturating_sub(1)),
+                Key::Named(NamedKey::ArrowUp) => menu.selected = menu.selected.saturating_sub(1),
+                Key::Named(NamedKey::Enter) => {
+                    let selected = menu.selected;
+                    self.run_link_action(selected);
+                },
+                _ => self.link_menu = None,
+            }
+            self.redraw();
+            return;
+        }
         if let Some(palette) = self.palette.as_mut() {
             let rename = palette.rename;
             match &key {
@@ -2482,6 +2639,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.hover_link = None;
                 self.redraw();
             },
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.open_link_menu(),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_press(),
                 ElementState::Released => self.mouse_release(),
@@ -2631,6 +2789,38 @@ fn parent_split(node: &Node, id: usize) -> Option<bool> {
 }
 
 
+/// Opens a URL or a file with the app of the system. A program or a script does not start: the file manager shows it.
+fn open_target(target: &str) -> bool {
+    let risky = ["exe", "bat", "cmd", "com", "ps1", "msi", "vbs", "js", "lnk", "scr", "app", "command", "sh", "pkg"];
+    let extension = std::path::Path::new(target).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    let is_url = target.starts_with("http");
+    platform::open(target, !is_url && extension.is_some_and(|e| risky.contains(&e.as_str())))
+}
+
+/// Starts a program with no console window (the Zed command is a console program).
+fn spawn_quiet(program: &str, args: &[String]) {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        command.creation_flags(0x0800_0000);
+    }
+    let _ = command.spawn();
+}
+
+/// The line and the column at the end of a path, as compilers print them: `main.rs:12:5` gives (12, 5),
+/// `main.rs:12` gives (12, 1). Other text gives `None`.
+fn line_col(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.rsplitn(3, ':');
+    let last: u32 = parts.next()?.parse().ok()?;
+    match parts.next().map(|p| p.parse::<u32>()) {
+        Some(Ok(line)) if parts.next().is_some() => Some((line, last)),
+        _ => Some((last, 1)),
+    }
+}
+
 /// Start and end of the word at `index`. A space, a quote, or a bracket ends the word.
 fn token_range(chars: &[char], index: usize) -> Option<(usize, usize)> {
     let stop = |c: char| c.is_whitespace() || "\"'<>()[]{}|".contains(c);
@@ -2703,7 +2893,9 @@ fn token_at(chars: &[char], index: usize) -> String {
 }
 
 /// Returns the target to open: an http(s) URL, or a path that exists. `file.rs:12:5` gives `file.rs`.
-fn resolve_link(text: &str, cwd: Option<&std::path::Path>) -> Option<String> {
+/// With `any_path`, a text that looks like a path (it has a `\` or `/`, or a file extension) is a target also when
+/// it does not exist: a relative path is the current folder of the shell joined with the text.
+fn resolve_link(text: &str, cwd: Option<&std::path::Path>, any_path: bool) -> Option<String> {
     if text.starts_with("http://") || text.starts_with("https://") {
         return Some(text.to_string());
     }
@@ -2718,9 +2910,12 @@ fn resolve_link(text: &str, cwd: Option<&std::path::Path>) -> Option<String> {
     if path.is_empty() {
         return None;
     }
+    // A word with a dot, such as `main.rs` or `v1.2`: the part after the last dot is 1 to 8 letters or digits.
+    let looks_like_path = path.contains(['\\', '/'])
+        || path.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=8).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()));
     let path = PathBuf::from(path);
     let path = if path.is_absolute() { path } else { cwd?.join(path) };
-    path.exists().then(|| path.to_string_lossy().into_owned())
+    (path.exists() || (any_path && looks_like_path)).then(|| path.to_string_lossy().into_owned())
 }
 
 fn resolve(color: Color, colors: &Colors, theme: &Theme) -> Rgb {
@@ -2822,7 +3017,7 @@ fn main() {
         let proxy = Proxy { id: 0, generation: 0, proxy: shell_proxy };
         let (cols, rows) = FIRST_SIZE;
         let term = pty::new_term(proxy.clone(), cols, rows);
-        let tx = pty::spawn_shell(term.clone(), proxy, App::window_size(cols, rows, None), None, first, None).expect("cannot start the shell");
+        let tx = pty::spawn_shell(term.clone(), proxy, App::window_size(cols, rows, None), None, first, None, None).expect("cannot start the shell");
         render::tick(start, "shell spawned");
         (term, tx)
     });
@@ -2845,6 +3040,7 @@ fn main() {
         drag_divider: None,
         drag_minimap: None,
         drag_tab: None,
+        link_menu: None,
         last_click: (start, Point::new(Line(0), Column(0)), 0),
         last_title_click: start,
         last_tab_click: (start, usize::MAX),
@@ -2908,6 +3104,15 @@ mod tests {
     }
 
     #[test]
+    fn line_and_column_come_from_the_end_of_a_path() {
+        assert_eq!(line_col(r"src\main.rs:12:5"), Some((12, 5)));
+        assert_eq!(line_col("main.rs:7"), Some((7, 1)));
+        assert_eq!(line_col(r"C:\a\b.rs:3:9"), Some((3, 9)));
+        assert_eq!(line_col(r"C:\a\b.rs"), None);
+        assert_eq!(line_col("https://a.b:8080"), Some((8080, 1)));
+    }
+
+    #[test]
     fn urls_start_at_the_scheme() {
         let text = |s: &str| s.chars().collect::<Vec<_>>();
         let urls = |s: &str| {
@@ -2925,15 +3130,22 @@ mod tests {
         assert_eq!(token_at(&line, 8), "https://example.com/a?b=1");
         assert_eq!(token_at(&line, 3), "");
         assert_eq!(token_at(&line, 40), r"src\main.rs:12:5");
-        assert_eq!(resolve_link("https://example.com/a", None).as_deref(), Some("https://example.com/a"));
+        assert_eq!(resolve_link("https://example.com/a", None, false).as_deref(), Some("https://example.com/a"));
         let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let local = format!("src{}main.rs:12:5", std::path::MAIN_SEPARATOR);
-        assert!(resolve_link(&local, Some(cwd)).unwrap().ends_with("main.rs"));
+        assert!(resolve_link(&local, Some(cwd), false).unwrap().ends_with("main.rs"));
         let absolute = cwd.join("Cargo.toml");
         let url = if cfg!(windows) { format!("file:///{}", absolute.display()) } else { format!("file://{}", absolute.display()) };
-        assert!(resolve_link(&url, None).is_some(), "{url}");
-        assert_eq!(resolve_link("no-such-file.txt", Some(cwd)), None);
-        assert_eq!(resolve_link("javascript:alert(1)", Some(cwd)), None);
+        assert!(resolve_link(&url, None, false).is_some(), "{url}");
+        assert_eq!(resolve_link("no-such-file.txt", Some(cwd), false), None);
+        assert_eq!(resolve_link("javascript:alert(1)", Some(cwd), false), None);
+        // For the menu, a relative path is the folder joined with the text, also when the file is not there.
+        let joined = cwd.join("no-such-dir").join("file.txt").to_string_lossy().into_owned();
+        assert_eq!(resolve_link(&format!("no-such-dir{}file.txt:4:2", std::path::MAIN_SEPARATOR), Some(cwd), true), Some(joined));
+        assert!(resolve_link("notes.txt", Some(cwd), true).is_some());
+        // A word with no dot and no separator is not a path.
+        assert_eq!(resolve_link("hello", Some(cwd), true), None);
+        assert_eq!(resolve_link("end.", Some(cwd), true), None);
     }
 
     #[test]
