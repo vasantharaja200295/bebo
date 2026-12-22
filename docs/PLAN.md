@@ -744,7 +744,7 @@ What remains: the NVIDIA OpenGL driver needs about 185 ms, and Windows PowerShel
 
 Neovim (LazyVim) showed two faults that Windows Terminal does not have.
 
-- **Box drawing and blocks.** The glyphs of U+2500 to U+259F in a font often do not fill the cell, so lines had gaps and the LazyVim logo broke apart. bebo now draws these characters as rectangles on whole pixels (`cell_shape` in `ui.rs`), as other terminals do. Each line character has four arms (up, right, down, left), each none, light, heavy, or double. The lines of a double arm stop at the matching line of the double arm across them. Rounded corners are square corners; the three diagonals stay with the font. A unit test checks that the lines meet at the cell edges.
+- **Box drawing and blocks.** The glyphs of U+2500 to U+259F in a font often do not fill the cell, so lines had gaps and the LazyVim logo broke apart. bebo now draws these characters as rectangles on whole pixels (`cell_shape` in `ui.rs`), as other terminals do. Each line character has four arms (up, right, down, left), each none, light, heavy, or double. The lines of a double arm stop at the matching line of the double arm across them. Rounded corners are curves (section 29); the three diagonals stay with the font. A unit test checks that the lines meet at the cell edges.
 - **Cell grid.** A character from a fallback font (an icon, a symbol, a letter with an accent) has another width, and the text after it in the same row moved off the grid. Each character that is not ASCII is now a separate text row at its cell, as wide characters were already. ASCII text keeps its runs, because ASCII has the width of the cell in the terminal font.
 - **Skipped frames.** A frame that the window did not show (`Occluded` or `Timeout`) is drawn again 100 ms later, until one shows.
 - Test note: with the display off (power plan: 3 minutes), Windows does not compose new GPU frames, and a capture shows an old image. Check that the display is on before a visual test.
@@ -765,3 +765,14 @@ A right click on a URL or a path opens a menu at the mouse (`open_link_menu`, `d
 - `file.rs:12:5` gives line 12, column 5 (`line_col`, with a unit test).
 - A relative path is the current folder of the shell joined with the text. For the menu, the path does not have to exist: a text with a `\` or `/`, or a file extension (`main.rs`), is a path (`resolve_link` with `any_path`). The hover underline and the left click still need a path that exists, so that not every word with a dot is a link.
 - Tested in a test window: the three menus, Go to folder, and Open in Neovim (Neovim opened at 12:5). Not tested, because they open other windows: Open, Copy, Open in Zed, Show in Explorer.
+
+## 29. Icons and rounded corners (2026-12-22)
+
+`docs/ISSUE-GLYPHS.md` has the faults and their causes.
+
+- **Icons.** Symbols Nerd Font Mono (v3.5.1) is inside bebo. A private code (U+E000 to U+F8FF, and from U+F0000) comes from the terminal font, then from the symbol font, and from no other font (`icon_font` in `render.rs`). Before, Segoe UI Symbol and Lucide gave wrong pictures.
+- **Icon size.** An icon of the symbol font is one cell wide, or 1.5 cells if the next cell is blank.
+- **Label ends.** `cell_shape` draws U+E0B0 to U+E0B7, so a label and its end have no gap.
+- **Rounded corners.** `cell_shape` draws U+256D to U+2570 as curves.
+- **Ligatures.** No change. The terminal font must have them: SF Mono and JetBrains Mono NL have none.
+- **Cost.** `bebo.exe` is 12.8 MB (10.2 MB before). The start time is the same.

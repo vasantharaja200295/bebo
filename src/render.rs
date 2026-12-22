@@ -10,6 +10,25 @@ use glyphon::{
 };
 use winit::window::Window;
 
+/// The font for the private codes (icons) that the terminal font does not have. It is inside bebo.
+const SYMBOLS: &str = "Symbols Nerd Font Mono";
+
+/// A code of the Private Use Areas. Unicode gives it no meaning, so each font can have a different picture for it.
+fn is_private(c: char) -> bool {
+    matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0x10fffd)
+}
+
+/// The font and weight that draw the private code `c`: the font of the text, or the symbol font. None: no font has it.
+/// The fallback search of cosmic-text is not correct for these codes: Segoe UI Symbol and Lucide have other pictures
+/// at the same codes, and the search does not use its preferred fonts if the text weight is not 400.
+fn icon_font<'a>(system: &mut FontSystem, family: &'a str, weight: Weight, c: char) -> Option<(&'a str, Weight)> {
+    [(family, weight), (SYMBOLS, Weight::NORMAL)].into_iter().find(|(name, weight)| {
+        let query = fontdb::Query { families: &[Family::Name(name)], weight: *weight, ..Default::default() };
+        let font = system.db().query(&query).and_then(|id| system.get_font(id, *weight));
+        font.is_some_and(|font| font.as_swash().charmap().map(c) != 0)
+    })
+}
+
 #[derive(Clone, Copy)]
 pub struct Quad {
     pub x: f32,
@@ -63,6 +82,8 @@ pub struct Row {
     /// Font size in pixels. 0 selects the terminal font size.
     pub size: f32,
     pub align: Align,
+    /// The cell after this row is blank, so an icon of the symbol font can be wider than its cell.
+    pub wide_icon: bool,
     /// Transparency. 0 is opaque and 255 is invisible.
     pub fade: u8,
     /// An image with its top left corner at (`x`, `y`): the image id and its size in pixels.
@@ -358,7 +379,7 @@ impl Gpu {
             }
             let mut list: Vec<(String, bool)> =
                 db.faces().filter_map(|f| f.families.first().map(|(n, _)| (n.clone(), f.monospaced))).collect();
-            list.retain(|(n, _)| n != "lucide");
+            list.retain(|(n, _)| n != "lucide" && n != SYMBOLS);
             list.sort_by_key(|(n, fixed)| (!fixed, n.to_lowercase()));
             list.dedup_by(|a, b| a.0 == b.0);
             self.families = list;
@@ -492,6 +513,7 @@ impl Gpu {
         row.font.hash(&mut hasher);
         size.to_bits().hash(&mut hasher);
         row.fade.hash(&mut hasher);
+        row.wide_icon.hash(&mut hasher);
         let key = hasher.finish();
         let frame_number = self.frame_number;
         let mut missed = false;
@@ -517,7 +539,13 @@ impl Gpu {
             let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_height));
             buffer.set_wrap(Wrap::None);
             buffer.set_size(None, Some(line_height));
-            let spans = row.spans.iter().map(|s| {
+            // An icon of the symbol font is one em wide. In the terminal, its size makes it as wide as a cell, or 1.5 cells
+            // if the next cell is blank (the width of the icons in a patched Nerd Font).
+            let cells = if row.wide_icon { 1.5 } else { 1.0 };
+            let icon_size = if mono { size * self.cell_w / self.font_px * cells } else { size };
+            let private = |c: char| row.font != Font::Icon && is_private(c);
+            let mut spans = Vec::new();
+            for s in &row.spans {
                 let mut attrs = base.clone().color(Color::rgba(s.color[0], s.color[1], s.color[2], 255 - row.fade));
                 if s.bold {
                     attrs = attrs.weight(bold);
@@ -525,8 +553,25 @@ impl Gpu {
                 if s.italic {
                     attrs = attrs.style(Style::Italic);
                 }
-                (s.text.as_str(), attrs)
-            });
+                // Each piece is usual text, with a private code at its end.
+                for piece in s.text.split_inclusive(private) {
+                    let icon = piece.chars().next_back().filter(|c| private(*c));
+                    let (text, code) = piece.split_at(piece.len() - icon.map_or(0, char::len_utf8));
+                    if !text.is_empty() {
+                        spans.push((text, attrs.clone()));
+                    }
+                    let Some(c) = icon else { continue };
+                    spans.push(match icon_font(&mut self.font_system, family, attrs.weight, c) {
+                        Some((SYMBOLS, weight)) => {
+                            let attrs = attrs.clone().family(Family::Name(SYMBOLS)).weight(weight).style(Style::Normal);
+                            (code, attrs.metrics(Metrics::new(icon_size, line_height)))
+                        },
+                        Some(_) => (code, attrs.clone()),
+                        // The replacement character, not a wrong picture from another font.
+                        None => ("\u{fffd}", attrs.clone()),
+                    });
+                }
+            }
             buffer.set_rich_text(spans, &base, Shaping::Advanced, None);
             buffer.shape_until_scroll(&mut self.font_system, false);
             let width = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
@@ -829,6 +874,8 @@ pub fn load_fonts(wanted: &[String], weight: u16, list: Option<std::path::PathBu
     // Segoe UI gives the characters that Geist does not have.
     db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!("../assets/fonts/Geist-Regular.ttf"))));
     db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!("../assets/fonts/Geist-SemiBold.ttf"))));
+    // The icons of the Nerd Fonts, for a terminal font without icons (see assets/fonts/SymbolsNerdFont-LICENSE.txt).
+    db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf"))));
     let text = list.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let mut from_list = Vec::new();
     for name in wanted.iter().filter(|n| !n.is_empty()) {
@@ -861,4 +908,29 @@ pub fn tick(start: std::time::Instant, label: &str) {
 /// sRGB byte to linear value. The surface format is sRGB.
 fn linear(c: u8) -> f32 {
     (c as f32 / 255.0).powf(2.2)
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn icons_come_from_the_terminal_font_or_the_symbol_font() {
+        let mut system = load_fonts(&[], 400, None).system;
+        // Geist has no icons. The weights are regular, medium (cosmic-text skips its fallback list), and bold.
+        for weight in [400, 500, 700].map(Weight) {
+            // PostgreSQL (also in Lucide), a round label end (also in Segoe UI Symbol and Lucide), and Docker.
+            for c in ['\u{e76e}', '\u{e0b4}', '\u{f308}'] {
+                assert_eq!(icon_font(&mut system, "Geist", weight, c), Some((SYMBOLS, Weight::NORMAL)), "{c:?}");
+            }
+        }
+        // The result is the same after the font list in the settings loads all system fonts.
+        system.db_mut().load_system_fonts();
+        assert_eq!(icon_font(&mut system, "Geist", Weight::MEDIUM, '\u{e76e}'), Some((SYMBOLS, Weight::NORMAL)));
+        // The terminal font is first if it has the icon. Lucide is the font with icons here.
+        assert_eq!(icon_font(&mut system, "lucide", Weight::NORMAL, '\u{e76e}'), Some(("lucide", Weight::NORMAL)));
+        // No picture from another font for a code that the two fonts do not have.
+        assert_eq!(icon_font(&mut system, "Geist", Weight::NORMAL, '\u{10fffd}'), None);
+        assert!(!is_private('a') && !is_private('\u{2500}') && !is_private('\u{1f600}'));
+    }
 }

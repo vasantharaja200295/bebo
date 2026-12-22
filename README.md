@@ -123,4 +123,4 @@ The script builds bebo for Apple Silicon and Intel, makes one `bebo.app` for bot
 
 bebo is under the MIT License; see [LICENSE](LICENSE).
 
-The interface font Geist is inside bebo under the SIL Open Font License; see [assets/fonts/OFL.txt](assets/fonts/OFL.txt). The icons come from Lucide.
+The interface font Geist is inside bebo under the SIL Open Font License; see [assets/fonts/OFL.txt](assets/fonts/OFL.txt). The interface icons come from Lucide. The terminal icons come from Nerd Fonts; see [assets/fonts/SymbolsNerdFont-LICENSE.txt](assets/fonts/SymbolsNerdFont-LICENSE.txt).

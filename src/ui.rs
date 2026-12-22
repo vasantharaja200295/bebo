@@ -78,7 +78,7 @@ impl Ui<'_> {
             Some(popup) if self.popup => &mut popup.1,
             _ => &mut self.frame.top_rows,
         };
-        layer.push(Row { x, y, clip: self.clip, spans, font, size, align, fade: self.fade, image: None });
+        layer.push(Row { x, y, clip: self.clip, spans, font, size, align, fade: self.fade, wide_icon: false, image: None });
     }
 
     fn text(&mut self, x: f32, mid: f32, text: &str, color: Rgb, font: Font, size: f32, align: Align) {
@@ -1116,7 +1116,8 @@ fn draw_pane(
                 let mut text = c.to_string();
                 text.extend(cell.zerowidth().into_iter().flatten());
                 let span = Span { text, color: fg, bold, italic };
-                frame.rows.push(Row { x, y, clip, spans: vec![span], font, ..Default::default() });
+                let wide_icon = col + 1 < cols && matches!(grid[line][Column(col + 1)].c, ' ' | '\t');
+                frame.rows.push(Row { x, y, clip, spans: vec![span], font, wide_icon, ..Default::default() });
                 seg_x = x + w;
                 continue;
             }
@@ -1267,7 +1268,7 @@ fn draw_pane(
 
 /// The arms of the box drawing characters U+2500 to U+257F: up, right, down, left.
 /// 0: no arm, 1: light, 2: heavy, 3: double. "x" is a diagonal, which the font draws.
-/// Dashed lines are solid lines here, and the rounded corners are square corners.
+/// Dashed lines are solid lines here. `cell_shape` draws the rounded corners as curves.
 const BOX_ARMS: [&str; 128] = [
     "0101", "0202", "1010", "2020", "0101", "0202", "1010", "2020", "0101", "0202", "1010", "2020", "0110", "0210", "0120", "0220",
     "0011", "0012", "0021", "0022", "1100", "1200", "2100", "2200", "1001", "1002", "2001", "2002", "1110", "1210", "2110", "1120",
@@ -1279,8 +1280,8 @@ const BOX_ARMS: [&str; 128] = [
     "1100", "x", "x", "x", "0001", "1000", "0100", "0010", "0002", "2000", "0200", "0020", "0201", "1020", "0102", "2010",
 ];
 
-/// Draws a box drawing character (U+2500 to U+257F) or a block element (U+2580 to U+259F) in the cell at (`x`, `y`)
-/// as rectangles: `rect(x0, y0, x1, y1, color)`. Returns false for other characters, which the font draws.
+/// Draws a box drawing character (U+2500 to U+257F), a block element (U+2580 to U+259F), or a label end (U+E0B0 to U+E0B7)
+/// in the cell at (`x`, `y`) as rectangles: `rect(x0, y0, x1, y1, color)`. Returns false for other characters, which the font draws.
 /// A font glyph of these characters often does not fill the cell, so the lines do not join from row to row.
 #[allow(clippy::too_many_arguments)]
 fn cell_shape(c: char, x: f32, y: f32, cw: f32, ch: f32, fg: Rgb, bg: Rgb, rect: &mut impl FnMut(f32, f32, f32, f32, Rgb)) -> bool {
@@ -1313,6 +1314,45 @@ fn cell_shape(c: char, x: f32, y: f32, cw: f32, ch: f32, fg: Rgb, bg: Rgb, rect:
         }
         return true;
     }
+    // A light line is about one eighth of the cell width. A heavy line is two times that.
+    let t = (cw / 8.0).round().max(1.0);
+    // Fills the cell pixel by pixel for a shape with a slope or a curve. `cover` gives the part of the pixel in the shape,
+    // from the middle of the pixel. The color of a pixel at the edge is a mix. Equal pixels in a row are one rectangle.
+    let mut fill = |cover: &dyn Fn(f32, f32) -> f32| {
+        for row in 0..(y1 - y0) as i32 {
+            let py = y0 + row as f32;
+            let at = |px: f32| if px < x1 { cover(px + 0.5, py + 0.5).clamp(0.0, 1.0) } else { -1.0 };
+            let (mut from, mut value) = (x0, at(x0));
+            let mut px = x0;
+            while px < x1 {
+                px += 1.0;
+                let next = at(px);
+                if next != value {
+                    if value > 0.05 {
+                        rect(from, py, px, py + 1.0, mix(bg, fg, value));
+                    }
+                    (from, value) = (px, next);
+                }
+            }
+        }
+    };
+    // Label ends of status lines (Powerline): a triangle or a half circle, full or only its edge, to the right or to the left.
+    if (0xe0b0..=0xe0b7).contains(&code) {
+        let (line, to_left, round) = (code & 1 != 0, code & 2 != 0, code & 4 != 0);
+        let (w, h) = (x1 - x0, (y1 - y0) / 2.0);
+        fill(&|px, py| {
+            let (dx, dy) = (if to_left { x1 - px } else { px - x0 }, (py - y0 - h).abs());
+            // The distance to the edge of the shape. It is less than 0 in the shape.
+            let distance = if round {
+                let f = (dx / w).hypot(dy / h);
+                (f - 1.0) * f / (dx / (w * w)).hypot(dy / (h * h))
+            } else {
+                (dx * h + dy * w - w * h) / w.hypot(h)
+            };
+            if line { t / 2.0 + 0.5 - (distance + t / 2.0).abs() } else { 0.5 - distance }
+        });
+        return true;
+    }
     if !(0x2500..=0x257f).contains(&code) {
         return false;
     }
@@ -1321,11 +1361,29 @@ fn cell_shape(c: char, x: f32, y: f32, cw: f32, ch: f32, fg: Rgb, bg: Rgb, rect:
         return false;
     }
     let [up, right, down, left] = [arms[0] - b'0', arms[1] - b'0', arms[2] - b'0', arms[3] - b'0'];
-    // A light line is about one eighth of the cell width. A heavy line is two times that.
-    let t = (cw / 8.0).round().max(1.0);
     let (cx, cy) = ((x0 + (x1 - x0) / 2.0).floor(), (y0 + (y1 - y0) / 2.0).floor());
     // The first pixel of a line of width `w` with its middle at `p`.
     let start = |p: f32, w: f32| p - (w / 2.0).floor();
+
+    // Rounded corners: a quarter of a circle between the two arms.
+    if (0x256d..=0x2570).contains(&code) {
+        // The middle of each line is the same as for a straight line, so the corner joins the cells next to it.
+        let (mx, my) = (start(cx, t) + t / 2.0, start(cy, t) + t / 2.0);
+        let r = (x1 - mx).min(mx - x0).min(y1 - my).min(my - y0);
+        fill(&|px, py| {
+            // The pixel from the middle of the lines, with the arms to the right and down.
+            let dx = if right == 1 { px - mx } else { mx - px };
+            let dy = if down == 1 { py - my } else { my - py };
+            let distance = match (dx >= r, dy >= r) {
+                (true, true) => return 0.0,
+                (true, false) => dy.abs(),
+                (false, true) => dx.abs(),
+                (false, false) => ((dx - r).hypot(dy - r) - r).abs(),
+            };
+            t / 2.0 + 0.5 - distance
+        });
+        return true;
+    }
 
     // Light and heavy arms: from the middle of the cell to its edge. The arm covers the middle, so the arms join.
     for (weight, horizontal, toward_end) in [(up, false, false), (right, true, true), (down, false, true), (left, true, false)] {
@@ -1405,6 +1463,22 @@ mod shape_tests {
         assert_eq!(corner.len(), 4);
         let (upper, left) = (corner[0], corner[2]);
         assert_eq!(upper.0, left.0, "{corner:?}");
+        // A rounded corner ends at the same pixels as the straight lines, and has no pixel where the lines cross.
+        let (h, v) = (rects('\u{2500}', 0.0)[0], v[0]);
+        for (c, right, down) in [('\u{256d}', true, true), ('\u{256e}', false, true), ('\u{256f}', false, false), ('\u{2570}', true, false)] {
+            let corner = rects(c, 0.0);
+            let side = |r: &&(f32, f32, f32, f32)| if right { r.2 == 8.0 } else { r.0 == 0.0 };
+            let end = |r: &&(f32, f32, f32, f32)| if down { r.3 == 17.0 } else { r.1 == 0.0 };
+            assert!(corner.iter().filter(side).all(|r| (r.1, r.3) == (h.1, h.3)) && corner.iter().any(|r| side(&r)), "{corner:?}");
+            assert!(corner.iter().filter(end).all(|r| (r.0, r.2) == (v.0, v.2)) && corner.iter().any(|r| end(&r)), "{corner:?}");
+            assert!(!corner.iter().any(|r| r.0 <= v.0 && r.2 > v.0 && r.1 <= h.1 && r.3 > h.1), "{corner:?}");
+        }
+        // A full label end touches the label on the full height of its flat side, and has its point on the other side.
+        for (c, flat) in [('\u{e0b0}', 0.0), ('\u{e0b2}', 8.0), ('\u{e0b4}', 0.0), ('\u{e0b6}', 8.0)] {
+            let end = rects(c, 0.0);
+            assert_eq!((0..17).filter(|y| end.iter().any(|r| r.1 == *y as f32 && (r.0 == flat || r.2 == flat))).count(), 17, "{c:?}");
+            assert!(end.iter().any(|r| r.1 == 8.0 && r.0.min(8.0 - r.2) <= 0.0 && r.2 - r.0 >= 6.0), "{c:?} {end:?}");
+        }
         // Other characters are for the font.
         assert!(!cell_shape('a', 0.0, 0.0, 8.0, 16.0, [0; 3], [0; 3], &mut |_, _, _, _, _| {}));
         assert!(!cell_shape('\u{2571}', 0.0, 0.0, 8.0, 16.0, [0; 3], [0; 3], &mut |_, _, _, _, _| {}));
