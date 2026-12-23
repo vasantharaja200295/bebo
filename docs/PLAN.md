@@ -352,7 +352,7 @@ This section is the status of the build from the reference designs. Where it and
 
 ### Test aids
 
-`BEBO_TEST` runs commands at start: `t` tab, `d` split right, `e` split down, `f` find, `p` palette, `m` profile menu, `l` light theme, `b` bottom layout.
+`BEBO_TEST` runs commands at start: `t` tab, `d` split right, `e` split down, `f` find, `p` palette, `m` profile menu, `l` light theme, `b` bottom layout, `g` lose the GPU context (section 30).
 
 ## 10. Settings page (2026-11-16)
 
@@ -776,3 +776,14 @@ A right click on a URL or a path opens a menu at the mouse (`open_link_menu`, `d
 - **Rounded corners.** `cell_shape` draws U+256D to U+2570 as curves.
 - **Ligatures.** No change. The terminal font must have them: SF Mono and JetBrains Mono NL have none.
 - **Cost.** `bebo.exe` is 12.8 MB (10.2 MB before). The start time is the same.
+
+## 30. Crash after sleep (2026-12-23)
+
+bebo closed with all its tabs when Windows resumed from sleep. Three crash dumps show the same cause.
+
+- **Cause.** After a resume, the NVIDIA OpenGL driver sometimes refuses the context (`wglMakeCurrent` fails). `wgpu` then panics (`AdapterContext::lock` in `wgpu-hal`, versions 30 and 31), and a panic stops bebo.
+- **Check.** Before each frame, `GlContext::ready` makes the context current with the same device contexts as `wgpu`. If the driver refuses, bebo skips the frame and tries again 100 ms later. A resize waits for the next good frame.
+- **New device.** After 3 seconds of refusals, a thread makes a new GPU device, and tries each second until the driver is ready. The tabs, the shells, and the fonts stay (`Gpu::abandon`, `start_gpu`). The old GPU objects stay in memory until bebo closes, because `wgpu` also panics when it removes them.
+- **Cost.** The check takes about 0.5 ms for each frame. The start time is the same.
+- **Limit.** A refusal in the middle of a frame still stops bebo. DirectX 12 and Metal have no check.
+- **Test.** `BEBO_TEST=g` destroys the context after the first frame. Without the check, bebo stops at the same line as in the crash dumps. With it, three shells in two tabs continue after 3 seconds. Not tested: a real sleep.

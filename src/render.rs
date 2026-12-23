@@ -153,7 +153,8 @@ pub struct Device {
     queue: wgpu::Queue,
 }
 
-pub fn init_device(t0: std::time::Instant) -> Device {
+/// An error is possible when the driver is not ready, for example after sleep.
+pub fn init_device(t0: std::time::Instant) -> Result<Device, String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     // OpenGL is the default: on the test PC it starts in about 250 ms and uses about 90 MB.
     // DirectX 12 needs about 600 ms and 160 MB, because wgpu examines each adapter. Set BEBO_BACKEND=dx12 to use it.
@@ -172,12 +173,56 @@ pub fn init_device(t0: std::time::Instant) -> Device {
     let adapter = pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference, ..Default::default() }),
     )
-    .expect("no GPU adapter");
+    .map_err(|e| format!("no GPU adapter: {e}"))?;
     tick(t0, "adapter (thread)");
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("no GPU device");
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))?;
     tick(t0, "device (thread)");
-    Device { instance, adapter, device, queue }
+    Ok(Device { instance, adapter, device, queue })
+}
+
+/// The OpenGL context of wgpu, for a check before each frame.
+///
+/// After sleep, the NVIDIA driver can refuse the context. wgpu then panics, and all tabs are lost.
+/// So bebo asks the driver first, with the same device contexts as wgpu.
+#[cfg(windows)]
+struct GlContext {
+    context: windows_sys::Win32::Graphics::OpenGL::HGLRC,
+    /// The device context of the hidden window of wgpu. wgpu uses it for all commands except the present.
+    hidden_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    window: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(windows)]
+impl GlContext {
+    /// None: the backend is not OpenGL.
+    fn new(device: &wgpu::Device, window: &Window) -> Option<Self> {
+        use windows_sys::Win32::Graphics::OpenGL::{wglGetCurrentContext, wglGetCurrentDC};
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: bebo only reads the handles, and does not destroy the device through them.
+        let device = unsafe { device.as_hal::<wgpu::hal::api::Gles>() }?;
+        // The lock makes the context current on this thread, so the two calls give the handles of wgpu.
+        let _lock = device.context().lock();
+        // SAFETY: the calls have no parameters and only read the state of this thread.
+        let (context, hidden_dc) = unsafe { (wglGetCurrentContext(), wglGetCurrentDC()) };
+        Some(Self { context, hidden_dc, window: handle.hwnd.get() as _ })
+    }
+
+    /// True if the driver accepts the context now.
+    fn ready(&self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+        use windows_sys::Win32::Graphics::OpenGL::wglMakeCurrent;
+        // SAFETY: the context and the hidden window live as long as the wgpu device. wgpu makes the context current only
+        // during its own calls, and all of them are on this thread, so no context is current here.
+        unsafe {
+            let dc = GetDC(self.window);
+            let ok = wglMakeCurrent(self.hidden_dc, self.context) != 0 && wglMakeCurrent(dc, self.context) != 0;
+            wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+            ReleaseDC(self.window, dc);
+            ok
+        }
+    }
 }
 
 pub struct Gpu {
@@ -205,8 +250,14 @@ pub struct Gpu {
     ui: String,
     /// Weight of the terminal font, 100 to 900. Bold text is 300 heavier.
     weight: u16,
-    /// The last frame did not show (the window was covered or hidden). The App draws it again.
+    /// The last frame did not show (the window was covered or hidden, or the driver was not ready). The App draws it again.
     pub missed: bool,
+    #[cfg(windows)]
+    gl: Option<GlContext>,
+    /// The time of the first frame that the driver refused. None: the driver accepts frames.
+    refused_at: Option<std::time::Instant>,
+    /// The surface needs the size in `config` before the next frame.
+    resized: bool,
     /// Images as RGBA pixels. The key is the image id and the size in pixels (the images are squares).
     images: HashMap<(u16, u16), Vec<u8>>,
     /// Shaped text for each row content. The key is the hash of the row.
@@ -288,7 +339,7 @@ impl Gpu {
         let vertex_capacity = 256 * 1024;
         let vertices = Self::vertex_buffer(&device, vertex_capacity);
 
-        let Fonts { system: font_system, from_list } = fonts;
+        let Fonts { system: font_system, from_list, families } = fonts;
         let has = |name: &str| font_system.db().faces().any(|f| f.families.iter().any(|(n, _)| n == name));
         let fallback = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
         let mono = ["JetBrains Mono NL", "Cascadia Mono", "SF Mono", "Menlo", "Consolas"].into_iter().find(|n| has(n)).unwrap_or(fallback).to_string();
@@ -302,6 +353,10 @@ impl Gpu {
         tick(t0, "text renderer");
 
         let mut gpu = Self {
+            #[cfg(windows)]
+            gl: GlContext::new(&device, &window),
+            refused_at: None,
+            resized: false,
             adapter_name: adapter.get_info().name,
             instance,
             device,
@@ -317,7 +372,7 @@ impl Gpu {
             atlas,
             text,
             mono,
-            families: Vec::new(),
+            families,
             font_cache: None,
             cached: from_list.into_iter().collect(),
             ui,
@@ -333,6 +388,42 @@ impl Gpu {
         };
         gpu.set_font_px(font_px);
         gpu
+    }
+
+    /// Removes a renderer with a lost context and gives its fonts, for a new renderer.
+    /// The GPU objects stay in memory until bebo closes: wgpu uses the context when it removes them, and then panics.
+    pub fn abandon(self) -> Fonts {
+        let Self { instance, device, queue, surface, pipeline, vertices, viewport, atlas, text, .. } = self;
+        std::mem::forget((instance, device, queue, surface, pipeline, vertices, viewport, atlas, text));
+        Fonts { system: self.font_system, from_list: self.cached.into_iter().collect(), families: self.families }
+    }
+
+    /// Asks the driver if it accepts commands. bebo must not call wgpu if the answer is no.
+    fn ready(&mut self) -> bool {
+        #[cfg(windows)]
+        let ready = self.gl.as_ref().is_none_or(|gl| gl.ready());
+        #[cfg(not(windows))]
+        let ready = true;
+        if ready {
+            self.refused_at = None;
+        } else {
+            self.refused_at.get_or_insert_with(std::time::Instant::now);
+        }
+        ready
+    }
+
+    /// The driver refused all frames for 3 seconds: the context does not come back.
+    pub fn lost(&self) -> bool {
+        self.refused_at.is_some_and(|t| t.elapsed().as_secs() >= 3)
+    }
+
+    /// Test aid: destroys the OpenGL context, as a permanent loss after sleep.
+    pub fn lose_context(&self) {
+        #[cfg(windows)]
+        if let Some(gl) = &self.gl {
+            // SAFETY: the context is not current. `ready` finds the loss before the next wgpu call.
+            unsafe { windows_sys::Win32::Graphics::OpenGL::wglDeleteContext(gl.context) };
+        }
     }
 
     fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -497,7 +588,7 @@ impl Gpu {
         let max = self.device.limits().max_texture_dimension_2d;
         self.config.width = width.clamp(1, max);
         self.config.height = height.clamp(1, max);
-        self.surface.configure(&self.device, &self.config);
+        self.resized = true;
     }
 
     pub fn size(&self) -> (f32, f32) {
@@ -592,6 +683,17 @@ impl Gpu {
     }
 
     pub fn render(&mut self, frame: &Frame, background: [u8; 3]) {
+        // ponytail: a refusal in the middle of a frame still panics in wgpu. The check makes that time some milliseconds long.
+        let check = std::time::Instant::now();
+        let ready = self.ready();
+        prof::add("render: driver check", check);
+        if !ready {
+            self.missed = true;
+            return;
+        }
+        if std::mem::take(&mut self.resized) {
+            self.surface.configure(&self.device, &self.config);
+        }
         let t0 = std::time::Instant::now();
         self.frame_number += 1;
         let (width, height) = self.size();
@@ -837,6 +939,8 @@ pub struct Fonts {
     system: FontSystem,
     /// The fonts that came from the font list, with all their files.
     from_list: Vec<String>,
+    /// See `Gpu::families`. Empty at the start.
+    families: Vec<(String, bool)>,
 }
 
 /// Loads the fonts that bebo uses at the start, and the fonts in `wanted` from the font list (see `Gpu::set_font_cache`).
@@ -898,7 +1002,7 @@ pub fn load_fonts(wanted: &[String], weight: u16, list: Option<std::path::PathBu
         probe.set_text("M", &Attrs::new().family(Family::Name(family)).weight(Weight(w)), Shaping::Advanced, None);
         probe.shape_until_scroll(&mut system, false);
     }
-    Fonts { system, from_list }
+    Fonts { system, from_list, families: Vec::new() }
 }
 
 pub fn tick(start: std::time::Instant, label: &str) {

@@ -687,7 +687,9 @@ struct App {
     gpu: Option<Gpu>,
     gpu_rx: std::sync::mpsc::Receiver<render::Device>,
     /// The GPU thread starts in `resumed`, after the window and the shell. It sends the device on this channel.
-    gpu_tx: Option<std::sync::mpsc::Sender<render::Device>>,
+    gpu_tx: std::sync::mpsc::Sender<render::Device>,
+    /// A thread makes a new GPU device, because the driver lost the old one.
+    gpu_restart: bool,
     /// The shell of the first tab (pane id 0). It starts on a second thread in `main`, and `resumed` adds its tab.
     first_tab: Option<(Profile, std::thread::JoinHandle<(SharedTerm, EventLoopSender)>)>,
     /// The thread that loads the fonts. `start_gpu` waits for it.
@@ -989,15 +991,35 @@ impl App {
         self.redraw();
     }
 
+    /// Makes the GPU device on a second thread. `start_gpu` gets it.
+    /// `restart`: the driver lost the old device. The thread tries again until the driver is ready.
+    fn init_gpu(&self, restart: bool) {
+        let (gpu_tx, proxy, start) = (self.gpu_tx.clone(), self.proxy.clone(), self.start);
+        std::thread::spawn(move || {
+            let device = loop {
+                match render::init_device(start) {
+                    Ok(device) => break device,
+                    Err(_) if restart => std::thread::sleep(Duration::from_secs(1)),
+                    Err(err) => panic!("{err}"),
+                }
+            };
+            let _ = gpu_tx.send(device);
+            let _ = proxy.send_event(UserEvent::GpuReady);
+        });
+    }
+
     /// Makes the renderer when the window and the GPU device are ready, then draws the first frame.
+    /// If bebo has a renderer, its device is lost, and the new renderer replaces it. The tabs and shells do not change.
     fn start_gpu(&mut self) {
         let Some(window) = self.window.clone() else { return };
-        if self.gpu.is_some() {
-            return;
-        }
         let Ok(parts) = self.gpu_rx.try_recv() else { return };
         self.scale = window.scale_factor() as f32;
-        let fonts = self.fonts.take().map(|t| t.join().expect("font thread")).unwrap_or_else(|| render::load_fonts(&[], 400, None));
+        let old = self.gpu.take().map(Gpu::abandon);
+        self.gpu_restart = false;
+        let first = old.is_none();
+        let fonts = old
+            .or_else(|| self.fonts.take().map(|t| t.join().expect("font thread")))
+            .unwrap_or_else(|| render::load_fonts(&[], 400, None));
         let mut gpu = Gpu::new(window, parts, fonts, self.settings.font_px * self.scale, self.start);
         gpu.set_font_cache(config_dir().map(|d| d.join("fonts.txt")));
         gpu.set_mono(&self.settings.font);
@@ -1012,9 +1034,13 @@ impl App {
         render::tick(self.start, "gpu ready");
         self.relayout();
         self.draw();
+        if !first {
+            return;
+        }
 
         // Test aid: BEBO_TEST runs these commands at start.
-        // t: tab, d: split right, e: split down, f: find, p: palette, m: profile menu, l: light theme, b: bottom layout.
+        // t: tab, d: split right, e: split down, f: find, p: palette, m: profile menu, l: light theme, b: bottom layout,
+        // g: lose the GPU context.
         for command in std::env::var("BEBO_TEST").unwrap_or_default().chars() {
             match command {
                 't' => self.new_tab(None),
@@ -1029,6 +1055,7 @@ impl App {
                 'l' => self.theme = theme::ONE_LIGHT,
                 's' => self.run(Cmd::Settings),
                 'b' => self.bottom = true,
+                'g' => self.gpu.as_ref().unwrap().lose_context(),
                 _ => {},
             }
         }
@@ -2582,14 +2609,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.tabs.push(Tab { id: 0, root: Node::Leaf(0), focus: 0, name: None, settings: false });
             self.relayout();
         }
-        if let Some(gpu_tx) = self.gpu_tx.take() {
-            let (proxy, start) = (self.proxy.clone(), self.start);
-            std::thread::spawn(move || {
-                let _ = gpu_tx.send(render::init_device(start));
-                let _ = proxy.send_event(UserEvent::GpuReady);
-            });
-        }
-        self.start_gpu();
+        self.init_gpu(false);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2716,6 +2736,11 @@ impl ApplicationHandler<UserEvent> for App {
             } else {
                 next = Some(next.map_or(due, |n| n.min(due)));
             }
+        }
+        // The driver lost the GPU device, for example during sleep.
+        if !self.gpu_restart && self.gpu.as_ref().is_some_and(|g| g.lost()) {
+            self.gpu_restart = true;
+            self.init_gpu(true);
         }
         // A frame that the window did not show (covered or hidden) is drawn again 100 ms later, until one frame shows.
         // Windows does not ask for a frame when the window shows again, so it would keep its old content.
@@ -3074,7 +3099,8 @@ fn main() {
         icon: None,
         admin: false,
         fonts: Some(fonts),
-        gpu_tx: Some(gpu_tx),
+        gpu_tx,
+        gpu_restart: false,
         first_tab: Some((first, first_shell)),
     };
     // The window needs the icon. No other thread loads DLLs yet, so this takes about 1 ms.
