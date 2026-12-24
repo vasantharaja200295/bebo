@@ -2,6 +2,8 @@
 
 bebo is a GPU terminal emulator for Windows and macOS, written in Rust. On Windows, it runs PowerShell 7, Windows PowerShell 5.1, Command Prompt, and WSL. On macOS, it runs zsh, bash, and PowerShell 7. Each shell runs in tabs and split panes.
 
+![bebo with three panes: Neovim, the test run, and the git log](docs/images/hero.png)
+
 ## Features
 
 - **Fast:** a key shows on the screen in about 4 ms. The idle CPU use is zero. The window shows in about 30 ms.
@@ -13,6 +15,17 @@ bebo is a GPU terminal emulator for Windows and macOS, written in Rust. On Windo
 - **Settings:** theme (One Dark, One Light, or the system theme), terminal font, size, and weight, interface font, cursor shape, tab bar, animations, and the default shell.
 - **Readable colors:** each text color has a contrast of at least 4.5:1 (WCAG AA). A unit test checks it.
 - **Administrator tabs (Windows):** open a shell as administrator from the profile menu.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Command blocks with a duration and an exit code](docs/images/blocks.png)<br>**Command blocks:** the duration, the exit code, and the minimap mark of a failed command | ![Find bar with 21 matches](docs/images/find.png)<br>**Find:** all matches have color, also in the minimap |
+| ![Command palette](docs/images/palette.png)<br>**Command palette:** each action and its shortcut | ![One Light theme](docs/images/light.png)<br>**One Light:** the same readable colors on a light background |
+
+![Settings page with a preview](docs/images/settings.png)
+
+The screenshots show bebo on Windows with Windows PowerShell, a custom prompt, LazyVim, and the JetBrainsMono Nerd Font.
 
 ## Install on Windows
 
